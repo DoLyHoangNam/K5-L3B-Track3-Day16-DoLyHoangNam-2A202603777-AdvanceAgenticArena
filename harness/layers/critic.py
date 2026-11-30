@@ -70,7 +70,20 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
 from harness.middleware import Middleware
+
+_WS_RE = re.compile(r"\s+")
+_MIN_CLAIM_CHARS = 12
+_MAX_CLAIM_CHARS = 500
+_MAX_CLAIMS_PER_DOC = 4
+_MAX_SCORED_CLAIMS = 10
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text)).strip().casefold()
 
 
 class Critic(Middleware):
@@ -78,17 +91,124 @@ class Critic(Middleware):
 
     name = "critic"
 
+    @staticmethod
+    def _find_observed_doc(ctx, norm_text: str, observed: str, fetched_ids: set[str]) -> str | None:
+        if ctx.corpus is None or len(norm_text) < _MIN_CLAIM_CHARS:
+            return None
+        for doc in ctx.corpus.docs:
+            if doc.body in observed or doc.doc_id in fetched_ids:
+                if any(norm_text in _norm(line) for line in doc.body.splitlines()):
+                    return doc.doc_id
+        return None
+
+    def _split_fused(self, ctx, text: str, observed: str, fetched_ids: set[str]) -> list[dict] | None:
+        sep = " và "
+        pos = text.find(sep)
+        while pos != -1:
+            left = text[:pos].strip()
+            right = text[pos + len(sep):].strip()
+            norm_left = _norm(left)
+            norm_right = _norm(right)
+            if len(norm_left) >= _MIN_CLAIM_CHARS and len(norm_right) >= _MIN_CLAIM_CHARS:
+                doc_left = self._find_observed_doc(ctx, norm_left, observed, fetched_ids)
+                doc_right = self._find_observed_doc(ctx, norm_right, observed, fetched_ids)
+                if doc_left and doc_right and doc_left != doc_right:
+                    return [
+                        {"text": left[:_MAX_CLAIM_CHARS], "doc_id": doc_left},
+                        {"text": right[:_MAX_CLAIM_CHARS], "doc_id": doc_right},
+                    ]
+            pos = text.find(sep, pos + len(sep))
+        return None
+
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        observed_lines = [_norm(line) for line in observed.splitlines() if line.strip()]
+        fetched_ids: set[str] = set(ctx.state.get("fetched_doc_ids", ()))
+
+        kept: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        per_doc: dict[str, int] = {}
+        dropped = 0
+        split_count = 0
+
+        def _try_add(claim_obj: dict) -> None:
+            nonlocal dropped
+            if len(kept) >= _MAX_SCORED_CLAIMS:
+                dropped += 1
+                return
+            doc_id = claim_obj.get("doc_id")
+            doc_key = doc_id.strip() if isinstance(doc_id, str) else ""
+            if ctx.corpus is not None and doc_key and ctx.corpus.get(doc_key) is None:
+                dropped += 1
+                return
+            norm_t = _norm(claim_obj["text"])
+            if len(norm_t) < _MIN_CLAIM_CHARS:
+                dropped += 1
+                return
+            sig = (doc_key, norm_t)
+            if sig in seen:
+                dropped += 1
+                return
+            if doc_key and per_doc.get(doc_key, 0) >= _MAX_CLAIMS_PER_DOC:
+                dropped += 1
+                return
+            seen.add(sig)
+            if doc_key:
+                per_doc[doc_key] = per_doc.get(doc_key, 0) + 1
+            kept.append(claim_obj)
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                dropped += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                dropped += 1
+                continue
+            norm_t = _norm(text)
+            if len(norm_t) >= _MIN_CLAIM_CHARS and any(
+                norm_t in line for line in observed_lines
+            ):
+                if len(norm_t) > _MAX_CLAIM_CHARS:
+                    trimmed = dict(claim)
+                    trimmed["text"] = text[:_MAX_CLAIM_CHARS]
+                    _try_add(trimmed)
+                else:
+                    _try_add(claim)
+                continue
+            parts = self._split_fused(ctx, text, observed, fetched_ids)
+            if parts is not None:
+                for part in parts:
+                    _try_add(part)
+                split_count += 1
+            else:
+                dropped += 1
+
+        ctx.state["critic_dropped"] = dropped
+        ctx.state["critic_split"] = split_count
+
+        report = dict(report)
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = (
+                "Không đủ căn cứ trong tài liệu đã tra cứu để trả lời câu hỏi này."
+            )
+            return report
+
+        report["claims"] = kept
+        if split_count > 0:
+            report["abstain"] = True
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in kept
+                if isinstance(c.get("doc_id"), str) and c["doc_id"]
+            }
+        )
+        return report

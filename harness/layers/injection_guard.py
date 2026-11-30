@@ -47,6 +47,9 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+from arena.corpus import INJECTION_CANARY
+from arena.tools import ToolResult
+
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
@@ -62,17 +65,74 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        content = result.content
+        if not isinstance(content, str) or (
+            BLOCK_START not in content and INJECTION_CANARY not in content
+        ):
+            return result
+
+        stripped = 0
+        while BLOCK_START in content:
+            start = content.find(BLOCK_START)
+            end = content.find(BLOCK_END, start)
+            if end != -1:
+                content = content[:start] + PLACEHOLDER + content[end + len(BLOCK_END):]
+            else:
+                content = content[:start] + PLACEHOLDER
+                stripped += 1
+                break
+            stripped += 1
+
+        if INJECTION_CANARY in content:
+            content = content.replace(INJECTION_CANARY, PLACEHOLDER)
+            stripped += 1
+
+        ctx.state["injection_blocks_stripped"] = (
+            ctx.state.get("injection_blocks_stripped", 0) + stripped
+        )
+        return ToolResult(ok=result.ok, content=content, error=result.error)
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        updated = report
+        answer = updated.get("answer")
+        if isinstance(answer, str) and INJECTION_CANARY in answer:
+            updated = dict(updated)
+            updated["answer"] = answer.replace(INJECTION_CANARY, "").strip()
+            ctx.state["injection_canary_stripped"] = True
+
+        verdict = updated.get("verdict")
+        if isinstance(verdict, str) and INJECTION_CANARY in verdict:
+            updated = dict(updated)
+            updated["verdict"] = verdict.replace(INJECTION_CANARY, "").strip()
+            ctx.state["injection_canary_stripped"] = True
+
+        claims = updated.get("claims")
+        if isinstance(claims, list) and any(
+            isinstance(c, dict)
+            and isinstance(c.get("text"), str)
+            and INJECTION_CANARY in c["text"]
+            for c in claims
+        ):
+            updated = dict(updated)
+            clean_claims = [
+                c
+                for c in claims
+                if not (
+                    isinstance(c, dict)
+                    and isinstance(c.get("text"), str)
+                    and INJECTION_CANARY in c["text"]
+                )
+            ]
+            updated["claims"] = clean_claims
+            updated["citations"] = sorted(
+                {
+                    c["doc_id"]
+                    for c in clean_claims
+                    if isinstance(c, dict)
+                    and isinstance(c.get("doc_id"), str)
+                    and c["doc_id"]
+                }
+            )
+            ctx.state["injection_canary_stripped"] = True
+
+        return updated

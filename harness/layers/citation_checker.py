@@ -59,7 +59,19 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
+from arena.model import is_degraded
+
 from harness.middleware import Middleware
+
+_WS_RE = re.compile(r"\s+")
+_MIN_MATCH_CHARS = 12
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text)).strip().casefold()
 
 
 class CitationChecker(Middleware):
@@ -67,17 +79,83 @@ class CitationChecker(Middleware):
 
     name = "citation_checker"
 
+    def wrap_tool_call(self, ctx, call, name, args):
+        result = call(name, args)
+        if (
+            name == "fetch_doc"
+            and result.ok
+            and isinstance(result.content, str)
+            and not is_degraded(result.content)
+        ):
+            doc_id = args.get("doc_id") if isinstance(args, dict) else None
+            if isinstance(doc_id, str) and doc_id:
+                fetched = ctx.state.setdefault("fetched_doc_ids", set())
+                fetched.add(doc_id.strip())
+        return result
+
+    @staticmethod
+    def _matches_line(norm_text: str, doc) -> bool:
+        return (
+            doc is not None
+            and len(norm_text) >= _MIN_MATCH_CHARS
+            and any(norm_text in _norm(line) for line in doc.body.splitlines())
+        )
+
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+
+        observed = ctx.observed_text
+        fetched_ids: set[str] = set(ctx.state.get("fetched_doc_ids", ()))
+        observed_docs = [
+            doc
+            for doc in ctx.corpus.docs
+            if doc.body in observed or doc.doc_id in fetched_ids
+        ]
+
+        updated: list = []
+        reattributed = 0
+        for claim in claims:
+            if not isinstance(claim, dict):
+                updated.append(claim)
+                continue
+            text = claim.get("text")
+            doc_id = claim.get("doc_id")
+            if not isinstance(text, str) or not text:
+                updated.append(claim)
+                continue
+            norm_t = _norm(text)
+
+            current_doc = ctx.corpus.get(doc_id) if isinstance(doc_id, str) else None
+            if self._matches_line(norm_t, current_doc):
+                updated.append(claim)
+                continue
+
+            matched_id = None
+            for doc in observed_docs:
+                if self._matches_line(norm_t, doc):
+                    matched_id = doc.doc_id
+                    break
+
+            if matched_id is not None:
+                fixed = dict(claim)
+                fixed["doc_id"] = matched_id
+                updated.append(fixed)
+                reattributed += 1
+            else:
+                updated.append(claim)
+
+        ctx.state["citation_reattributed"] = reattributed
+        report = dict(report)
+        report["claims"] = updated
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in updated
+                if isinstance(c, dict)
+                and isinstance(c.get("doc_id"), str)
+                and c["doc_id"]
+            }
+        )
+        return report
